@@ -1,93 +1,106 @@
-# livewallpaperengine
+# LiveWallpaperApp — D3D11 Video Wallpaper Behind Desktop Icons
 
+A .NET 8 application that plays a hardware-decoded video as your Windows desktop wallpaper, rendered **behind desktop icons** using Direct3D 11 and FFmpeg.
 
+---
 
-## Getting started
+## How It Works
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+### The Problem
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+Getting D3D content to render **behind** desktop icons on modern Windows is notoriously tricky. Several common approaches fail:
 
-## Add your files
+| Approach | Result |
+|---|---|
+| `SetParent` to the bare `WorkerW` | D3D swapchain content becomes invisible |
+| `SetWindowPos` to place below the icons `WorkerW` in Z-order | Window stays **above** icons on many systems |
+| `DirectComposition` (`CreateTargetForHwnd`) | `E_ACCESSDENIED` (0x80070005) on some configurations |
+| `DwmRegisterThumbnail` onto the wallpaper WorkerW | `E_INVALIDARG` — destination windows reject the thumbnail |
+| Creating a child window of the bare `WorkerW` | D3D content completely invisible |
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+### The Solution: Child Window of `Progman`
+
+The **only** approach that worked was making our D3D window a **child of `Progman`** (the Program Manager window) and placing it **below** `SHELLDLL_DefView` (the desktop icons container) within Progman's child-window Z-order.
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/DEATHGOD89/livewallpaperengine.git
-git branch -M main
-git push -uf origin main
+Progman (0x203FA)            ← the desktop shell window
+├── OurWindow (0x220556)     ← our D3D swapchain, placed BELOW DefView
+├── SHELLDLL_DefView (0x20414) ← desktop icons, rendered ON TOP of us
 ```
 
-## Integrate with your tools
+#### Step-by-step
 
-* [Set up project integrations](https://gitlab.com/DEATHGOD89/livewallpaperengine/-/settings/integrations)
+1. **Find `Progman`** via `FindWindow("Progman", null)` — this window already contains the `SHELLDLL_DefView` that holds desktop icons.
 
-## Collaborate with your team
+2. **Find `SHELLDLL_DefView`** inside Progman via `FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null)`.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+3. **Create our window as a `WS_CHILD` of Progman** using `CreateWindowEx` with `WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS` and `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` extended styles.
 
-## Test and Deploy
+4. **Place our window below `SHELLDLL_DefView`** in Z-order within Progman:
+   ```csharp
+   SetWindowPos(ourHwnd, defView, 0, 0, 0, 0,
+       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+   ```
+   This ensures `SHELLDLL_DefView` (icons) renders **above** our D3D content.
 
-Use the built-in continuous integration in GitLab.
+5. **Create a D3D11 swapchain** for our child window and render video frames to it.
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+### Key Insights
 
-***
+- **`Progman` ≠ `WorkerW`**: On your system, `Progman` (class name `"Progman"`) contains the icons via `SHELLDLL_DefView`, while the bare `WorkerW` is a separate wallpaper layer. D3D child windows of `Progman` work correctly; child windows of `WorkerW` do not.
 
-# Editing this README
+- **Windows version matters**: On Windows 10/11, the desktop architecture can vary. Some systems put `SHELLDLL_DefView` in a `WorkerW` (not `Progman`). Our `WorkerWManager` has fallback strategies for different configurations, but the `Progman` approach was the one that worked here.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+- **No `SetParent`**: Creating the window with the correct parent **from the start** avoids the rendering issues that `SetParent` causes with D3D swapchains.
 
-## Suggestions for a good README
+---
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+## Requirements
 
-## Name
-Choose a self-explaining name for your project.
+- Windows 10 or 11
+- [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0)
+- A GPU with Direct3D 11 support
+- FFmpeg (distributed via `FFmpeg.AutoGen` NuGet package — binaries included in build output)
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## Building & Running
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+```powershell
+cd LiveWallpaperApp
+dotnet run --project LiveWallpaper.Host -- "C:\path\to\video.mp4"
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+Press **Ctrl+C** to stop the wallpaper.
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+## Project Structure
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+```
+LiveWallpaperApp/
+├── LiveWallpaper.Host/          ← Entry point (Program.cs — the test harness)
+│   └── Program.cs               ← Main logic: Progman child + D3D + video loop
+├── LiveWallpaper.Core/
+│   ├── Rendering/
+│   │   └── DirectXRenderer.cs   ← D3D11 device, swapchain, NV12→RGB shader
+│   ├── Utils/
+│   │   ├── NativeWindow.cs      ← Win32 window creation (supports child/parent)
+│   │   └── WorkerWManager.cs    ← WorkerW/Progman discovery with 3 fallback strategies
+│   └── Video/
+│       ├── FFmpegDecoder.cs     ← Hardware-accelerated video decoding
+│       ├── FrameScheduler.cs    ← Video frame timing
+│       └── VideoClock.cs        ← PTS-based clock sync
+```
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+## Troubleshooting
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+If the wallpaper appears **above** icons:
+- Ensure `Progman` is the parent window (not `WorkerW`)
+- Verify `SHELLDLL_DefView` exists as a child of `Progman`
+- Check that `SetWindowPos(hwnd, defView, ...)` returns `True`
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+If no video appears:
+- Verify the video file path is correct
+- Check the console output for FFmpeg decoder errors
+- Ensure `D3D11` swapchain creation succeeds
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+## Credits
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Approach inspired by open-source wallpaper tools (Wallpaper Engine, Lively Wallpaper) that use the `Progman` + `0x052C` + child-window technique.

@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Drawing;
 using System.Windows.Forms;
-using Microsoft.Win32;
 using System.Text.Json;
 
 namespace LiveWallpaper.Host
@@ -16,12 +15,11 @@ namespace LiveWallpaper.Host
         private static string _configFile;
         private static string _videoFile;
         private static ToolStripMenuItem _toggleItem;
-        private static ToolStripMenuItem _autoStartItem;
+        private static Mutex _appMutex;
 
         class AppConfig
         {
             public string VideoFile { get; set; } = "";
-            public bool AutoStart { get; set; } = true;
         }
 
         static AppConfig LoadConfig()
@@ -42,66 +40,11 @@ namespace LiveWallpaper.Host
         {
             try
             {
-                var config = new AppConfig
-                {
-                    VideoFile = _videoFile ?? "",
-                    AutoStart = IsAutoStartEnabled()
-                };
+                var config = new AppConfig { VideoFile = _videoFile ?? "" };
                 string json = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(_configFile, json);
             }
             catch { }
-        }
-
-        static string GetExePath()
-        {
-            string path = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-            if (path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-                path = path.Replace(".dll", ".exe", StringComparison.OrdinalIgnoreCase);
-            return path;
-        }
-
-        static bool IsAutoStartEnabled()
-        {
-            try
-            {
-                using (var ts = new Microsoft.Win32.TaskScheduler.TaskService())
-                {
-                    var task = ts.GetTask("LiveWallpaperEngine");
-                    return task != null;
-                }
-            }
-            catch { return false; }
-        }
-
-        static void SetAutoStart(bool enable)
-        {
-            try
-            {
-                using (var ts = new Microsoft.Win32.TaskScheduler.TaskService())
-                {
-                    if (enable)
-                    {
-                        var td = ts.NewTask();
-                        td.RegistrationInfo.Description = "Live Wallpaper Engine";
-                        td.Triggers.Add(new Microsoft.Win32.TaskScheduler.LogonTrigger { Delay = TimeSpan.FromSeconds(15) });
-                        td.Actions.Add(new Microsoft.Win32.TaskScheduler.ExecAction(GetExePath(), "", null));
-                        td.Settings.DisallowStartIfOnBatteries = false;
-                        td.Settings.StopIfGoingOnBatteries = false;
-                        
-                        ts.RootFolder.RegisterTaskDefinition("LiveWallpaperEngine", td);
-                    }
-                    else
-                    {
-                        ts.RootFolder.DeleteTask("LiveWallpaperEngine", false);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                try { File.AppendAllText(_logFile, $"{DateTime.Now:HH:mm:ss} TaskScheduler Error: {ex.Message}\n"); } catch { }
-                MessageBox.Show("Could not modify Task Scheduler. Please run as Administrator.", "Live Wallpaper", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
         }
 
         static bool ValidateFFmpegDlls()
@@ -128,6 +71,19 @@ namespace LiveWallpaper.Host
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "LiveWallpaper");
             Directory.CreateDirectory(appData);
+
+            bool createdNew;
+            _appMutex = new Mutex(true, "LiveWallpaperEngine_SingleInstance_Mutex", out createdNew);
+
+            if (!createdNew)
+            {
+                if (args.Length > 0 && File.Exists(args[0]))
+                {
+                    try { File.WriteAllText(Path.Combine(appData, "new_wallpaper.txt"), args[0]); } catch { }
+                }
+                return;
+            }
+
             _logFile = Path.Combine(appData, "log.txt");
             _configFile = Path.Combine(appData, "config.json");
 
@@ -159,16 +115,11 @@ namespace LiveWallpaper.Host
             var changeItem = new ToolStripMenuItem("Change Wallpaper...");
             changeItem.Click += OnChange;
 
-            _autoStartItem = new ToolStripMenuItem("Run at Windows startup");
-            _autoStartItem.Click += OnToggleAutoStart;
-
             var exitItem = new ToolStripMenuItem("Exit");
             exitItem.Click += OnExit;
 
             _trayMenu.Items.Add(_toggleItem);
             _trayMenu.Items.Add(changeItem);
-            _trayMenu.Items.Add(new ToolStripSeparator());
-            _trayMenu.Items.Add(_autoStartItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(exitItem);
 
@@ -179,8 +130,6 @@ namespace LiveWallpaper.Host
             _trayIcon.DoubleClick += OnToggle;
 
             var config = LoadConfig();
-            _autoStartItem.Checked = IsAutoStartEnabled();
-
             _videoFile = config.VideoFile;
             if (args.Length > 0 && File.Exists(args[0]))
             {
@@ -194,14 +143,31 @@ namespace LiveWallpaper.Host
                 _toggleItem.Text = "Stop Wallpaper";
             }
 
-            Application.Run();
-        }
+            var timer = new System.Windows.Forms.Timer { Interval = 1000 };
+            timer.Tick += (s, e) => 
+            {
+                string cmdFile = Path.Combine(appData, "new_wallpaper.txt");
+                if (File.Exists(cmdFile))
+                {
+                    try
+                    {
+                        string newVid = File.ReadAllText(cmdFile);
+                        File.Delete(cmdFile);
+                        if (File.Exists(newVid))
+                        {
+                            _videoFile = newVid;
+                            SaveConfig();
+                            if (_engine.IsRunning) StopWallpaper();
+                            StartWallpaper();
+                            _toggleItem.Text = "Stop Wallpaper";
+                        }
+                    }
+                    catch { }
+                }
+            };
+            timer.Start();
 
-        static void OnToggleAutoStart(object sender, EventArgs e)
-        {
-            bool enable = !_autoStartItem.Checked;
-            _autoStartItem.Checked = enable;
-            SetAutoStart(enable);
+            Application.Run();
         }
 
         static void StartWallpaper()

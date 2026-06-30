@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using System.Threading;
 using SharpGen.Runtime;
 using Vortice.Direct3D;
@@ -25,11 +24,10 @@ namespace LiveWallpaper.Core.Rendering
         private ID3D11Buffer _constantBuffer;
         private int _texWidth = 0;
         private int _texHeight = 0;
-        private Format _texFormat = Format.Unknown;
 
         public DirectXRenderer(int width, int height, IntPtr? targetHwnd = null)
         {
-            var deviceFlags = DeviceCreationFlags.BgraSupport;
+            var deviceFlags = DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport;
 
             ID3D11Device device = null;
             ID3D11DeviceContext context = null;
@@ -176,122 +174,127 @@ float4 PSMain(PS_IN input) : SV_Target {
             return SwapChain.GetBuffer<ID3D11Texture2D>(0);
         }
 
-        public void DrawNV12Texture(IntPtr texturePtr, int actualWidth, int actualHeight, int sliceIndex = 0)
+        public void DrawNV12Data(IntPtr nv12Data, int width, int height, int actualWidth, int actualHeight)
         {
-            Marshal.AddRef(texturePtr);
-            ID3D11Texture2D? sourceTex = null;
+            EnsureShaderTexture(width, height);
+
+            uint rowPitch = (uint)width;
+            uint depthPitch = (uint)(height * width);
+            IntPtr uvData = nv12Data + width * height;
+
+            unsafe
+            {
+                Context.UpdateSubresource((ID3D11Resource)_shaderTexture, 0u, null, nv12Data, rowPitch, depthPitch);
+                Context.UpdateSubresource((ID3D11Resource)_shaderTexture, 1u, null, uvData, rowPitch, depthPitch / 2);
+            }
+
+            RenderFrame(actualWidth, actualHeight);
+        }
+
+        private void EnsureShaderTexture(int width, int height)
+        {
+            if (_shaderTexture != null && _texWidth == width && _texHeight == height)
+                return;
+
+            _srvY?.Dispose();
+            _srvUV?.Dispose();
+            _shaderTexture?.Dispose();
+
+            _texWidth = width;
+            _texHeight = height;
+
+            var newDesc = new Texture2DDescription
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                Format = Format.NV12,
+                MipLevels = 1,
+                ArraySize = 1,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource,
+                MiscFlags = ResourceOptionFlags.None
+            };
+
             try
             {
-                sourceTex = new ID3D11Texture2D(texturePtr);
-                var desc = sourceTex.Description;
-
-                if (_shaderTexture == null || _texWidth != (int)desc.Width || _texHeight != (int)desc.Height || _texFormat != desc.Format)
-                {
-                    _srvY?.Dispose();
-                    _srvUV?.Dispose();
-                    _shaderTexture?.Dispose();
-
-                    _texWidth = (int)desc.Width;
-                    _texHeight = (int)desc.Height;
-                    _texFormat = desc.Format;
-
-                    var newDesc = new Texture2DDescription
-                    {
-                        Width = desc.Width,
-                        Height = desc.Height,
-                        Format = Format.NV12,
-                        MipLevels = 1,
-                        ArraySize = 1,
-                        SampleDescription = new SampleDescription(1, 0),
-                        Usage = ResourceUsage.Default,
-                        BindFlags = BindFlags.ShaderResource,
-                        MiscFlags = ResourceOptionFlags.None
-                    };
-
-                    try
-                    {
-                        _shaderTexture = Device.CreateTexture2D(newDesc);
-                    }
-                    catch
-                    {
-                        newDesc.BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget;
-                        _shaderTexture = Device.CreateTexture2D(newDesc);
-                    }
-
-                    var srvDescY = new ShaderResourceViewDescription
-                    {
-                        Format = Format.R8_UNorm,
-                        ViewDimension = ShaderResourceViewDimension.Texture2D,
-                        Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 }
-                    };
-                    _srvY = Device.CreateShaderResourceView(_shaderTexture, srvDescY);
-
-                    var srvDescUV = new ShaderResourceViewDescription
-                    {
-                        Format = Format.R8G8_UNorm,
-                        ViewDimension = ShaderResourceViewDimension.Texture2D,
-                        Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 }
-                    };
-                    _srvUV = Device.CreateShaderResourceView(_shaderTexture, srvDescUV);
-                }
-
-                Context.CopySubresourceRegion(_shaderTexture, 0, 0, 0, 0, sourceTex, (uint)sliceIndex, null);
-
-                using var backBuffer = GetBackBuffer();
-                using var rtv = Device.CreateRenderTargetView(backBuffer);
-
-                Context.OMSetRenderTargets(rtv);
-                Context.RSSetViewport(new Viewport(0, 0, SwapChain.Description1.Width, SwapChain.Description1.Height));
-
-                float videoRatio = (float)actualWidth / actualHeight;
-                float screenRatio = (float)SwapChain.Description1.Width / SwapChain.Description1.Height;
-
-                float uvScaleX = (float)actualWidth / desc.Width;
-                float uvScaleY = (float)actualHeight / desc.Height;
-
-                float scaleX = uvScaleX;
-                float scaleY = uvScaleY;
-                float offsetX = 0.0f;
-                float offsetY = 0.0f;
-
-                if (videoRatio > screenRatio)
-                {
-                    scaleX = screenRatio / videoRatio * uvScaleX;
-                    offsetX = (uvScaleX - scaleX) / 2.0f;
-                }
-                else
-                {
-                    scaleY = videoRatio / screenRatio * uvScaleY;
-                    offsetY = (uvScaleY - scaleY) / 2.0f;
-                }
-
-                Context.Map(_constantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None, out var mappedResource);
-                unsafe
-                {
-                    float* data = (float*)mappedResource.DataPointer;
-                    data[0] = scaleX;
-                    data[1] = scaleY;
-                    data[2] = offsetX;
-                    data[3] = offsetY;
-                }
-                Context.Unmap(_constantBuffer, 0);
-
-                Context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-                Context.VSSetShader(_vertexShader);
-                Context.VSSetConstantBuffer(0, _constantBuffer);
-                Context.PSSetShader(_pixelShader);
-
-                Context.PSSetShaderResources(0, 2, new ID3D11ShaderResourceView[] { _srvY!, _srvUV! });
-                Context.PSSetSampler(0, _sampler);
-
-                Context.Draw(3, 0);
-
-                Context.PSSetShaderResources(0, 2, new ID3D11ShaderResourceView[] { null!, null! });
+                _shaderTexture = Device.CreateTexture2D(newDesc);
             }
-            finally
+            catch
             {
-                sourceTex?.Dispose();
+                newDesc.BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget;
+                _shaderTexture = Device.CreateTexture2D(newDesc);
             }
+
+            var srvDescY = new ShaderResourceViewDescription
+            {
+                Format = Format.R8_UNorm,
+                ViewDimension = ShaderResourceViewDimension.Texture2D,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 }
+            };
+            _srvY = Device.CreateShaderResourceView(_shaderTexture, srvDescY);
+
+            var srvDescUV = new ShaderResourceViewDescription
+            {
+                Format = Format.R8G8_UNorm,
+                ViewDimension = ShaderResourceViewDimension.Texture2D,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 }
+            };
+            _srvUV = Device.CreateShaderResourceView(_shaderTexture, srvDescUV);
+        }
+
+        private void RenderFrame(int actualWidth, int actualHeight)
+        {
+            using var backBuffer = GetBackBuffer();
+            using var rtv = Device.CreateRenderTargetView(backBuffer);
+
+            Context.OMSetRenderTargets(rtv);
+            Context.RSSetViewport(new Viewport(0, 0, SwapChain.Description1.Width, SwapChain.Description1.Height));
+
+            float videoRatio = (float)actualWidth / actualHeight;
+            float screenRatio = (float)SwapChain.Description1.Width / SwapChain.Description1.Height;
+
+            float uvScaleX = (float)actualWidth / _texWidth;
+            float uvScaleY = (float)actualHeight / _texHeight;
+
+            float scaleX = uvScaleX;
+            float scaleY = uvScaleY;
+            float offsetX = 0.0f;
+            float offsetY = 0.0f;
+
+            if (videoRatio > screenRatio)
+            {
+                scaleX = screenRatio / videoRatio * uvScaleX;
+                offsetX = (uvScaleX - scaleX) / 2.0f;
+            }
+            else
+            {
+                scaleY = videoRatio / screenRatio * uvScaleY;
+                offsetY = (uvScaleY - scaleY) / 2.0f;
+            }
+
+            Context.Map(_constantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None, out var mappedResource);
+            unsafe
+            {
+                float* data = (float*)mappedResource.DataPointer;
+                data[0] = scaleX;
+                data[1] = scaleY;
+                data[2] = offsetX;
+                data[3] = offsetY;
+            }
+            Context.Unmap(_constantBuffer, 0);
+
+            Context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+            Context.VSSetShader(_vertexShader);
+            Context.VSSetConstantBuffer(0, _constantBuffer);
+            Context.PSSetShader(_pixelShader);
+
+            Context.PSSetShaderResources(0, 2, new ID3D11ShaderResourceView[] { _srvY!, _srvUV! });
+            Context.PSSetSampler(0, _sampler);
+
+            Context.Draw(3, 0);
+
+            Context.PSSetShaderResources(0, 2, new ID3D11ShaderResourceView[] { null!, null! });
         }
 
         public Result Present(int syncInterval)
@@ -326,7 +329,6 @@ float4 PSMain(PS_IN input) : SV_Target {
                 _srvUV = null;
                 _texWidth = 0;
                 _texHeight = 0;
-                _texFormat = Format.Unknown;
 
                 SwapChain?.Dispose();
 

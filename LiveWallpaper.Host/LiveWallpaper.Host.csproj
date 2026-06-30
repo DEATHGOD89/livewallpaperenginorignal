@@ -5,13 +5,16 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\LiveWallpaper\*.dll">
+    <None Include="ffmpeg\av*.dll">
+      <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="..\LiveWallpaper\*.exe">
+    <None Include="ffmpeg\sw*.dll">
+      <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="..\LiveWallpaper\*.json">
+    <None Include="ffmpeg\FFmpeg.AutoGen.dll">
+      <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
@@ -26,6 +29,7 @@
     <RollForward>LatestPatch</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LegacyCorruptedStateExceptionPolicy>true</LegacyCorruptedStateExceptionPolicy>
   </PropertyGroup>
 

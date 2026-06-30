@@ -1,6 +1,5 @@
 using System;
 using System.Runtime.InteropServices;
-using System.Runtime.ExceptionServices;
 using System.IO;
 using System.Threading;
 using LiveWallpaper.Core;
@@ -10,7 +9,7 @@ using SharpGen.Runtime;
 
 namespace LiveWallpaper.Host
 {
-    class WallpaperEngine : IDisposable
+    unsafe class WallpaperEngine : IDisposable
     {
         [DllImport("user32.dll")]
         static extern int GetSystemMetrics(int nIndex);
@@ -34,6 +33,7 @@ namespace LiveWallpaper.Host
         const uint SWP_NOMOVE = 0x0002;
         const uint SWP_NOSIZE = 0x0001;
         const uint SWP_NOACTIVATE = 0x0010;
+        static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
 
         const int DXGI_ERROR_DEVICE_REMOVED = unchecked((int)0x887A0005);
         const int DXGI_ERROR_DEVICE_RESET = unchecked((int)0x887A0007);
@@ -66,9 +66,14 @@ namespace LiveWallpaper.Host
 
         public void Start(string videoFile)
         {
-            if (_running) { Log("EXIT_TRACE: Start skipped — already running"); return; }
+            if (_running) return;
+            
+            // If the old thread is still shutting down, wait for it
+            _renderThread?.Join();
+            
             _videoFile = videoFile;
             _running = true;
+            _crashCount = 0; // Reset crash count on manual start
             _renderThread = new Thread(RenderLoop)
             {
                 IsBackground = true,
@@ -80,12 +85,12 @@ namespace LiveWallpaper.Host
 
         public void Stop()
         {
-            Log("EXIT_TRACE: Stop() called");
             _running = false;
-            _renderThread?.Join(3000);
+            if (_renderThread != null && Thread.CurrentThread != _renderThread)
+            {
+                _renderThread.Join();
+            }
             _renderThread = null;
-            Cleanup();
-            Stopped?.Invoke();
         }
 
         private void Log(string msg)
@@ -106,9 +111,9 @@ namespace LiveWallpaper.Host
             _nativeWindow = null;
         }
 
-        [HandleProcessCorruptedStateExceptions]
         private void RenderLoop()
         {
+            bool crashedThisRun = false;
             try
             {
                 if (!File.Exists(_videoFile))
@@ -126,7 +131,6 @@ namespace LiveWallpaper.Host
 
                 var clock = new VideoClock();
                 var scheduler = new FrameScheduler(clock);
-                // Start will be called on first frame
                 bool gotFirstFrame = false;
                 bool videoEnded = false;
                 int frameCount = 0;
@@ -134,105 +138,126 @@ namespace LiveWallpaper.Host
                 int loopIterations = 0;
                 while (_running)
                 {
-                    if (!_running) { Log("EXIT_TRACE: _running false at loop top"); break; }
-                    _nativeWindow.ProcessMessages();
-
-                    if (_reattachPending)
+                    try
                     {
-                        _reattachPending = false;
-                        Log("EXIT_TRACE: reattach pending");
+                        if (!_running) break;
+                        _nativeWindow.ProcessMessages();
+
+                        if (_reattachPending)
+                        {
+                            _reattachPending = false;
+                            DoReattach();
+                            if (!_running) break;
+                            gotFirstFrame = false;
+                            videoEnded = false;
+                            frameCount = 0;
+                            clock.Reset(0);
+                        }
+
+                        if (!videoEnded && _decoder.TryGetNextFrame(out double pts))
+                        {
+                            if (!gotFirstFrame) 
+                            { 
+                                Log("First frame"); 
+                                gotFirstFrame = true;
+                                clock.Start(pts);
+                            }
+                            if (pts < clock.GetCurrentPts() - 1.0) clock.Reset(pts);
+                            scheduler.WaitForNextFrame(pts);
+                            _renderer.DrawNV12Data((IntPtr)_decoder.Nv12Data, _decoder.Width, _decoder.Height, _decoder.Width, _decoder.Height);
+                            var presentResult = _renderer.Present(1);
+
+                            if (presentResult.Failure)
+                            {
+                                int hr = presentResult.Code;
+                                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+                                {
+                                    int reason = _renderer.Device.DeviceRemovedReason.Code;
+                                    Log($"D3D device lost (0x{hr:X}), reason=0x{reason:X} — reattaching");
+                                    try { File.AppendAllText(_logFile, $"{DateTime.Now:HH:mm:ss} Device Lost Reason: 0x{reason:X}\n"); } catch { }
+                                    DoReattach();
+                                    if (!_running) break;
+                                    gotFirstFrame = false;
+                                    videoEnded = false;
+                                    frameCount = 0;
+                                    clock.Reset(0);
+                                    continue;
+                                }
+                            }
+
+                            frameCount++;
+                            if (frameCount % 300 == 0)
+                                Log($"Frame {frameCount}");
+                        }
+                        else if (!gotFirstFrame) break;
+                        else if (!videoEnded)
+                        {
+                            Log("Video ended — looping");
+                            _decoder.SeekToStart();
+                            videoEnded = false;
+                        }
+
+                        loopIterations++;
+                    }
+                    catch (SharpGenException ex) when (ex.ResultCode.Code == DXGI_ERROR_DEVICE_REMOVED || ex.ResultCode.Code == DXGI_ERROR_DEVICE_RESET)
+                    {
+                        Log($"D3D Device Loss Exception (0x{ex.ResultCode.Code:X}) — reattaching");
                         DoReattach();
-                        if (!_running) { Log("EXIT_TRACE: reattach stopped engine"); break; }
                         gotFirstFrame = false;
                         videoEnded = false;
                         frameCount = 0;
                         clock.Reset(0);
                     }
-
-                    if (!videoEnded && _decoder.TryGetNextFrame(out double pts, out IntPtr tex, out int slice))
+                    catch (Exception ex)
                     {
-                        if (!gotFirstFrame) 
-                        { 
-                            Log("First frame"); 
-                            gotFirstFrame = true;
-                            clock.Start(pts);
-                        }
-                        if (pts < clock.GetCurrentPts() - 1.0) clock.Reset(pts);
-                        scheduler.WaitForNextFrame(pts);
-                        _renderer.DrawNV12Texture(tex, _decoder.Width, _decoder.Height, slice);
-                        var presentResult = _renderer.Present(1);
-                        _decoder.ReleaseFrame();
-
-                        if (presentResult.Failure)
-                        {
-                            int hr = presentResult.Code;
-                            Log($"EXIT_TRACE: Present failed hr=0x{hr:X}");
-                            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-                            {
-                                int reason = _renderer.Device.DeviceRemovedReason.Code;
-                                Log($"D3D device lost (0x{hr:X}), reason=0x{reason:X} — reattaching");
-                                try { File.AppendAllText(_logFile, $"{DateTime.Now:HH:mm:ss} Device Lost Reason: 0x{reason:X}\n"); } catch { }
-                                DoReattach();
-                                if (!_running) break;
-                                gotFirstFrame = false;
-                                videoEnded = false;
-                                frameCount = 0;
-                                clock.Reset(0);
-                                continue;
-                            }
-                        }
-
-                        frameCount++;
-                        if (frameCount % 300 == 0)
-                            Log($"Frame {frameCount}");
+                        Log($"Render Loop Error: [{ex.GetType().Name}] {ex.Message}");
+                        Thread.Sleep(1000);
                     }
-                    else if (!gotFirstFrame) { Log("EXIT_TRACE: no first frame, breaking"); break; }
-                    else if (!videoEnded)
-                    {
-                        Log("Video ended — looping");
-                        _decoder.SeekToStart();
-                        videoEnded = false;
-                    }
-
-                    loopIterations++;
-                    if (loopIterations == 1) Log("EXIT_TRACE: first loop done");
                 }
 
-                Log("EXIT_TRACE: while loop exited, _running=" + _running);
+                Log("Render loop exited");
             }
             catch (Exception ex)
             {
                 Interlocked.Increment(ref _crashCount);
                 Log($"Engine CRASH #{_crashCount}: {ex.GetType().Name}: {ex.Message}");
+                crashedThisRun = true;
             }
             finally
             {
                 _running = false;
                 Cleanup();
                 Stopped?.Invoke();
-                if (_crashCount > 0)
+                if (crashedThisRun)
                     Crashed?.Invoke();
             }
         }
 
         private bool InitializeDesktopWallpaper()
         {
-            var host = LiveWallpaper.Core.Utils.WorkerWManager.FindDesktopHost();
-            for (int i = 0; i < 50; i++)
+            // Wait for Explorer (Progman)
+            while (FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null) == IntPtr.Zero)
             {
-                if (host.mode != LiveWallpaper.Core.Utils.WorkerWManager.WindowMode.Unknown) break;
                 if (!_running) return false;
                 Thread.Sleep(100);
-                host = LiveWallpaper.Core.Utils.WorkerWManager.FindDesktopHost();
             }
 
-            if (host.mode == LiveWallpaper.Core.Utils.WorkerWManager.WindowMode.Unknown)
+            IntPtr host = LiveWallpaper.Core.Utils.WorkerWManager.GetWallpaperHost();
+            for (int i = 0; i < 50; i++)
+            {
+                if (host != IntPtr.Zero) break;
+                if (!_running) return false;
+                Thread.Sleep(100);
+                host = LiveWallpaper.Core.Utils.WorkerWManager.GetWallpaperHost();
+            }
+
+            if (host == IntPtr.Zero)
             {
                 Log("Desktop Host not found after 5s retry");
                 return false;
             }
 
-            Log($"Host: 0x{host.parent:X}, DefView: 0x{host.defView:X}, Mode: {host.mode}");
+            Log($"Host: 0x{host:X}");
 
             // Create window as top-level first (FlipSequential requires top-level for swapchain)
             _nativeWindow = new LiveWallpaper.Core.Utils.NativeWindow(_screenWidth, _screenHeight, IntPtr.Zero);
@@ -243,16 +268,20 @@ namespace LiveWallpaper.Host
             Log("Renderer created");
 
             // Now reparent to desktop host and place below DefView
-            _nativeWindow.Reparent(host.parent);
-
-            if (host.defView != IntPtr.Zero)
+            _nativeWindow.Reparent(host);
+            IntPtr defView = FindWindowEx(host, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero)
             {
-                SetWindowPos(_nativeWindow.Handle, host.defView, 0, 0, _screenWidth, _screenHeight,
-                    SWP_NOACTIVATE);
-                SetLayeredWindowAttributes(_nativeWindow.Handle, 0, 255, LWA_ALPHA);
-                Log("Placed below DefView (layered)");
+                SetWindowPos(_nativeWindow.Handle, defView, 0, 0, _screenWidth, _screenHeight, SWP_NOACTIVATE);
+                Log("Placed below DefView");
             }
-            Log("Renderer created");
+            else
+            {
+                SetWindowPos(_nativeWindow.Handle, HWND_BOTTOM, 0, 0, _screenWidth, _screenHeight, SWP_NOACTIVATE);
+                Log("Placed at bottom (no DefView found)");
+            }
+            SetLayeredWindowAttributes(_nativeWindow.Handle, 0, 255, LWA_ALPHA);
+            Log("Attached to host (layered)");
 
             Exception lastDecodeEx = null;
             for (int i = 0; i < 10; i++)
@@ -261,7 +290,7 @@ namespace LiveWallpaper.Host
                 {
                     _decoder?.Dispose();
                     _decoder = new FFmpegDecoder();
-                    _decoder.Initialize(_videoFile, _renderer.Device);
+                    _decoder.Initialize(_videoFile);
                     lastDecodeEx = null;
                     break;
                 }
@@ -275,7 +304,7 @@ namespace LiveWallpaper.Host
             }
             if (lastDecodeEx != null)
             {
-                Log($"Failed to initialize decoder after 10 retries: {lastDecodeEx.Message}");
+                Log($"Failed to initialize decoder after 10 retries: [{lastDecodeEx.GetType().Name}] {lastDecodeEx.Message}");
                 return false;
             }
             Log($"Decoding: {Path.GetFileName(_videoFile)} ({_decoder.Width}x{_decoder.Height})");
@@ -297,15 +326,13 @@ namespace LiveWallpaper.Host
 
             try
             {
-                IntPtr progman = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);
-                if (progman == IntPtr.Zero)
+                IntPtr host = LiveWallpaper.Core.Utils.WorkerWManager.GetWallpaperHost();
+                if (host == IntPtr.Zero)
                 {
-                    Log("Reattach: Progman not found — stopping");
+                    Log("Reattach: Host not found — stopping");
                     _running = false;
                     return;
                 }
-
-                IntPtr defView = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
 
                 Result deviceStatus = _renderer.CheckDeviceStatus();
                 bool deviceLost = deviceStatus.Failure;
@@ -323,11 +350,11 @@ namespace LiveWallpaper.Host
                     _nativeWindow = new LiveWallpaper.Core.Utils.NativeWindow(_screenWidth, _screenHeight, IntPtr.Zero);
 
                     _renderer = new DirectXRenderer(_screenWidth, _screenHeight, _nativeWindow.Handle);
-                    _nativeWindow.Reparent(progman);
+                    _nativeWindow.Reparent(host);
                     Log("Reattach: new renderer created");
 
                     _decoder = new FFmpegDecoder();
-                    _decoder.Initialize(_videoFile, _renderer.Device);
+                    _decoder.Initialize(_videoFile);
                     Log("Reattach: new decoder initialized");
 
                     _monitor?.Dispose();
@@ -337,7 +364,7 @@ namespace LiveWallpaper.Host
                 {
                     Log("Reattach: device OK — reparenting only");
 
-                    _nativeWindow.Reparent(progman);
+                    _nativeWindow.Reparent(host);
 
                     bool swapChainRecreated = _renderer.RecreateSwapChain(_nativeWindow.Handle, _screenWidth, _screenHeight);
                     if (!swapChainRecreated)
@@ -353,19 +380,22 @@ namespace LiveWallpaper.Host
                         _nativeWindow = new LiveWallpaper.Core.Utils.NativeWindow(_screenWidth, _screenHeight, IntPtr.Zero);
 
                         _renderer = new DirectXRenderer(_screenWidth, _screenHeight, _nativeWindow.Handle);
-                        _nativeWindow.Reparent(progman);
+                        _nativeWindow.Reparent(host);
                         _decoder = new FFmpegDecoder();
-                        _decoder.Initialize(_videoFile, _renderer.Device);
+                        _decoder.Initialize(_videoFile);
 
                         _monitor?.Dispose();
                         _monitor = new DesktopMonitor(_nativeWindow.Handle, OnDesktopHierarchyChanged);
                     }
                 }
 
-                if (_nativeWindow != null && defView != IntPtr.Zero)
+                if (_nativeWindow != null)
                 {
-                    SetWindowPos(_nativeWindow.Handle, defView, 0, 0, _screenWidth, _screenHeight,
-                        SWP_NOACTIVATE);
+                    IntPtr defView = FindWindowEx(host, IntPtr.Zero, "SHELLDLL_DefView", null);
+                    if (defView != IntPtr.Zero)
+                        SetWindowPos(_nativeWindow.Handle, defView, 0, 0, _screenWidth, _screenHeight, SWP_NOACTIVATE);
+                    else
+                        SetWindowPos(_nativeWindow.Handle, HWND_BOTTOM, 0, 0, _screenWidth, _screenHeight, SWP_NOACTIVATE);
                     SetLayeredWindowAttributes(_nativeWindow.Handle, 0, 255, LWA_ALPHA);
                 }
 

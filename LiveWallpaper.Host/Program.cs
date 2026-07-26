@@ -20,7 +20,12 @@ namespace LiveWallpaper.Host
         class AppConfig
         {
             public string VideoFile { get; set; } = "";
+            public bool EcoMode { get; set; } = false;
+            public bool PauseOnBattery { get; set; } = true;
         }
+
+        private static ToolStripMenuItem _ecoItem;
+        private static ToolStripMenuItem _batteryItem;
 
         static AppConfig LoadConfig()
         {
@@ -40,7 +45,12 @@ namespace LiveWallpaper.Host
         {
             try
             {
-                var config = new AppConfig { VideoFile = _videoFile ?? "" };
+                var config = new AppConfig
+                {
+                    VideoFile = _videoFile ?? "",
+                    EcoMode = _ecoItem?.Checked ?? false,
+                    PauseOnBattery = _batteryItem?.Checked ?? true,
+                };
                 string json = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(_configFile, json);
             }
@@ -87,6 +97,19 @@ namespace LiveWallpaper.Host
             _logFile = Path.Combine(appData, "log.txt");
             _configFile = Path.Combine(appData, "config.json");
 
+            // Rotate the log so it can never grow unbounded (it previously grew
+            // forever — "Frame N" lines alone add up over months).
+            try
+            {
+                var logInfo = new FileInfo(_logFile);
+                if (logInfo.Exists && logInfo.Length > 5_000_000)
+                {
+                    File.Copy(_logFile, Path.Combine(appData, "log.old.txt"), true);
+                    File.Delete(_logFile);
+                }
+            }
+            catch { }
+
             if (!ValidateFFmpegDlls())
             {
                 MessageBox.Show("Missing FFmpeg DLLs. Reinstall the application.", "Live Wallpaper - Fatal Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -115,13 +138,34 @@ namespace LiveWallpaper.Host
             var changeItem = new ToolStripMenuItem("Change Wallpaper...");
             changeItem.Click += OnChange;
 
+            var autoStartItem = new ToolStripMenuItem("Start with Windows");
+            autoStartItem.CheckOnClick = true;
+            autoStartItem.Checked = IsAutoStartEnabled();
+            autoStartItem.Click += OnAutoStartToggle;
+
+            _ecoItem = new ToolStripMenuItem("Eco Mode (half frame rate)");
+            _ecoItem.CheckOnClick = true;
+            _ecoItem.Click += (s, e) => { _engine.EcoMode = _ecoItem.Checked; SaveConfig(); };
+
+            _batteryItem = new ToolStripMenuItem("Pause on Battery");
+            _batteryItem.CheckOnClick = true;
+            _batteryItem.Click += (s, e) => { _engine.PauseOnBattery = _batteryItem.Checked; SaveConfig(); };
+
             var exitItem = new ToolStripMenuItem("Exit");
             exitItem.Click += OnExit;
 
             _trayMenu.Items.Add(_toggleItem);
             _trayMenu.Items.Add(changeItem);
+            _trayMenu.Items.Add(autoStartItem);
+            _trayMenu.Items.Add(_ecoItem);
+            _trayMenu.Items.Add(_batteryItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(exitItem);
+
+            // Force handle creation so BeginInvoke from the engine's render thread
+            // always works — previously, if the menu had never been opened, the
+            // Stopped/Crashed handlers silently no-oped and the toggle text went stale.
+            _ = _trayMenu.Handle;
 
             _trayIcon.ContextMenuStrip = _trayMenu;
             _trayIcon.Icon = SystemIcons.Application;
@@ -131,6 +175,15 @@ namespace LiveWallpaper.Host
 
             var config = LoadConfig();
             _videoFile = config.VideoFile;
+            _ecoItem.Checked = config.EcoMode;
+            _batteryItem.Checked = config.PauseOnBattery;
+            _engine.EcoMode = config.EcoMode;
+            _engine.PauseOnBattery = config.PauseOnBattery;
+
+            // Pause while the session is locked — rendering behind the lock
+            // screen is invisible and wastes battery.
+            Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
+
             if (args.Length > 0 && File.Exists(args[0]))
             {
                 _videoFile = args[0];
@@ -217,7 +270,9 @@ namespace LiveWallpaper.Host
                 {
                     if (!_engine.IsRunning && !string.IsNullOrEmpty(_videoFile) && File.Exists(_videoFile))
                     {
-                        _engine.Start(_videoFile);
+                        // Automatic restart must NOT reset the crash counter,
+                        // otherwise MaxCrashRetries can never trigger.
+                        _engine.Start(_videoFile, resetCrashCount: false);
                         _toggleItem.Text = "Stop Wallpaper";
                     }
                 });
@@ -269,8 +324,48 @@ namespace LiveWallpaper.Host
             }
         }
 
+        static void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock)
+                _engine.ExternalPause = true;
+            else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock)
+                _engine.ExternalPause = false;
+        }
+
+        const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValueName = "LiveWallpaper";
+
+        static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath);
+                return key?.GetValue(RunValueName) != null;
+            }
+            catch { return false; }
+        }
+
+        static void OnAutoStartToggle(object sender, EventArgs e)
+        {
+            var item = (ToolStripMenuItem)sender;
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKeyPath);
+                if (item.Checked)
+                    key.SetValue(RunValueName, $"\"{Application.ExecutablePath}\"");
+                else
+                    key.DeleteValue(RunValueName, false);
+            }
+            catch (Exception ex)
+            {
+                try { File.AppendAllText(_logFile, $"{DateTime.Now:HH:mm:ss} AutoStart toggle failed: {ex.Message}\n"); } catch { }
+                item.Checked = IsAutoStartEnabled(); // revert UI to actual state
+            }
+        }
+
         static void OnExit(object sender, EventArgs e)
         {
+            try { Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
             _engine.Stop();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();

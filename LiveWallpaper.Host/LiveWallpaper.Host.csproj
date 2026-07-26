@@ -5,11 +5,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="ffmpeg\av*.dll">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="ffmpeg\sw*.dll">
+    <!-- Only the FFmpeg DLLs the decoder actually needs. avfilter-11.dll (35MB)
+         and avdevice-62.dll (3.7MB) were copied by the old av*.dll glob but are
+         never loaded. swresample stays: avcodec links against it. -->
+    <None Include="ffmpeg\avcodec-62.dll;ffmpeg\avformat-62.dll;ffmpeg\avutil-60.dll;ffmpeg\swscale-9.dll;ffmpeg\swresample-6.dll">
       <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -17,10 +16,6 @@
       <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="TaskScheduler" Version="2.12.2" />
   </ItemGroup>
 
   <PropertyGroup>

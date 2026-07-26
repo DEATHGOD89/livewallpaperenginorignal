@@ -21,6 +21,7 @@ namespace LiveWallpaper.Core.Rendering
         private ID3D11Texture2D? _shaderTexture;
         private ID3D11ShaderResourceView? _srvY;
         private ID3D11ShaderResourceView? _srvUV;
+        private ID3D11RenderTargetView? _rtv;
         private ID3D11Buffer _constantBuffer;
         private int _texWidth = 0;
         private int _texHeight = 0;
@@ -140,16 +141,28 @@ float4 PSMain(PS_IN input) : SV_Target {
 }";
 
             Vortice.D3DCompiler.Compiler.Compile(vsSource, "VSMain", "vsMain", "vs_5_0", out Vortice.Direct3D.Blob vsBlob, out Vortice.Direct3D.Blob vsError);
-            if (vsError != null) Console.WriteLine("VS Error: " + vsError.AsString());
+            // A failed compile used to null-ref on vsBlob with the real error hidden
+            // in an invisible Console (WinExe) — surface it in the exception instead.
+            if (vsBlob == null)
+            {
+                string err = vsError != null ? vsError.AsString() : "unknown error";
+                vsError?.Dispose();
+                throw new InvalidOperationException("Vertex shader compile failed: " + err);
+            }
+            if (vsError != null) { Console.WriteLine("VS Warning: " + vsError.AsString()); vsError.Dispose(); }
             _vertexShader = Device.CreateVertexShader(vsBlob.AsBytes());
             vsBlob.Dispose();
-            if (vsError != null) vsError.Dispose();
 
             Vortice.D3DCompiler.Compiler.Compile(psSource, "PSMain", "psMain", "ps_5_0", out Vortice.Direct3D.Blob psBlob, out Vortice.Direct3D.Blob psError);
-            if (psError != null) Console.WriteLine("PS Error: " + psError.AsString());
+            if (psBlob == null)
+            {
+                string err = psError != null ? psError.AsString() : "unknown error";
+                psError?.Dispose();
+                throw new InvalidOperationException("Pixel shader compile failed: " + err);
+            }
+            if (psError != null) { Console.WriteLine("PS Warning: " + psError.AsString()); psError.Dispose(); }
             _pixelShader = Device.CreatePixelShader(psBlob.AsBytes());
             psBlob.Dispose();
-            if (psError != null) psError.Dispose();
 
             _sampler = Device.CreateSamplerState(new SamplerDescription
             {
@@ -245,10 +258,16 @@ float4 PSMain(PS_IN input) : SV_Target {
 
         private void RenderFrame(int actualWidth, int actualHeight)
         {
-            using var backBuffer = GetBackBuffer();
-            using var rtv = Device.CreateRenderTargetView(backBuffer);
+            // Cache the render-target view instead of recreating it every frame.
+            // (Valid for D3D11 flip-model swapchains: the runtime rotates buffer 0
+            // internally, so the buffer-0 RTV always targets the current back buffer.)
+            if (_rtv == null)
+            {
+                using var backBuffer = GetBackBuffer();
+                _rtv = Device.CreateRenderTargetView(backBuffer);
+            }
 
-            Context.OMSetRenderTargets(rtv);
+            Context.OMSetRenderTargets(_rtv);
             Context.RSSetViewport(new Viewport(0, 0, SwapChain.Description1.Width, SwapChain.Description1.Height));
 
             float videoRatio = (float)actualWidth / actualHeight;
@@ -330,6 +349,9 @@ float4 PSMain(PS_IN input) : SV_Target {
                 _texWidth = 0;
                 _texHeight = 0;
 
+                _rtv?.Dispose();
+                _rtv = null;
+
                 SwapChain?.Dispose();
 
                 using var dxgiDevice = Device.QueryInterface<IDXGIDevice>();
@@ -364,6 +386,7 @@ float4 PSMain(PS_IN input) : SV_Target {
         {
             _srvY?.Dispose();
             _srvUV?.Dispose();
+            _rtv?.Dispose();
             _shaderTexture?.Dispose();
             _vertexShader?.Dispose();
             _pixelShader?.Dispose();

@@ -28,6 +28,35 @@ namespace LiveWallpaper.Host
         [DllImport("user32.dll")]
         static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
+        [DllImport("user32.dll")]
+        static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("kernel32.dll")]
+        static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;      // 0 = battery, 1 = AC, 255 = unknown
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
         const uint LWA_ALPHA = 0x2;
 
         const uint SWP_NOMOVE = 0x0002;
@@ -55,6 +84,14 @@ namespace LiveWallpaper.Host
         public bool IsRunning => _running;
         public int CrashCount => _crashCount;
 
+        /// <summary>Eco mode: decode-skip every 2nd frame (half frame rate, ~half the cost).</summary>
+        public volatile bool EcoMode;
+        /// <summary>Pause playback while the machine runs on battery power.</summary>
+        public volatile bool PauseOnBattery;
+        /// <summary>External pause request (e.g. session locked), set by the host app.</summary>
+        public volatile bool ExternalPause;
+        private bool _ecoFlip;
+
         public event Action Stopped;
         public event Action<string> LogMessage;
         public event Action Crashed;
@@ -64,16 +101,21 @@ namespace LiveWallpaper.Host
             _logFile = logFile;
         }
 
-        public void Start(string videoFile)
+        public void Start(string videoFile, bool resetCrashCount = true)
         {
             if (_running) return;
-            
+
             // If the old thread is still shutting down, wait for it
             _renderThread?.Join();
-            
+
             _videoFile = videoFile;
             _running = true;
-            _crashCount = 0; // Reset crash count on manual start
+            // Only MANUAL starts reset the counter. The automatic crash-restart in
+            // Program.OnEngineCrashed passes false — previously it reset the count
+            // on every restart, so MaxCrashRetries could never trigger and a
+            // reliably-crashing setup restarted forever every ~2s.
+            if (resetCrashCount)
+                _crashCount = 0;
             _renderThread = new Thread(RenderLoop)
             {
                 IsBackground = true,
@@ -134,6 +176,16 @@ namespace LiveWallpaper.Host
                 bool gotFirstFrame = false;
                 bool videoEnded = false;
                 int frameCount = 0;
+                double lastPts = 0;
+                bool pausedForOcclusion = false;
+
+                // Watchdog: detect a destroyed wallpaper window (Explorer restart).
+                // We watch OUR OWN window instead of polling WorkerW handles — WorkerW
+                // handles legitimately change (that's why the old 2s poller was removed
+                // for false-positive reattach loops), but our window only dies when the
+                // desktop hierarchy really broke.
+                var watchdogSw = System.Diagnostics.Stopwatch.StartNew();
+                var occlusionSw = System.Diagnostics.Stopwatch.StartNew();
 
                 int loopIterations = 0;
                 while (_running)
@@ -143,6 +195,16 @@ namespace LiveWallpaper.Host
                         if (!_running) break;
                         _nativeWindow.ProcessMessages();
 
+                        if (watchdogSw.ElapsedMilliseconds > 2000)
+                        {
+                            watchdogSw.Restart();
+                            if (_nativeWindow != null && !IsWindow(_nativeWindow.Handle))
+                            {
+                                Log("Wallpaper window destroyed (Explorer restart?) — reattaching");
+                                _reattachPending = true;
+                            }
+                        }
+
                         if (_reattachPending)
                         {
                             _reattachPending = false;
@@ -151,19 +213,71 @@ namespace LiveWallpaper.Host
                             gotFirstFrame = false;
                             videoEnded = false;
                             frameCount = 0;
+                            lastPts = 0;
                             clock.Reset(0);
                         }
 
-                        if (!videoEnded && _decoder.TryGetNextFrame(out double pts))
+                        // Skip decoding/rendering while the wallpaper is invisible or
+                        // the machine should save power (checked once per second):
+                        //  - a fullscreen window covers the desktop
+                        //  - running on battery (if the user enabled that option)
+                        //  - the session is locked (set by the host via ExternalPause)
+                        if (occlusionSw.ElapsedMilliseconds > 1000)
                         {
-                            if (!gotFirstFrame) 
-                            { 
-                                Log("First frame"); 
+                            occlusionSw.Restart();
+                            bool covered = IsDesktopCovered();
+                            bool onBattery = PauseOnBattery && IsOnBattery();
+                            bool shouldPause = covered || onBattery || ExternalPause;
+                            if (shouldPause && !pausedForOcclusion)
+                            {
+                                pausedForOcclusion = true;
+                                Log(covered ? "Paused (desktop covered by fullscreen window)"
+                                    : onBattery ? "Paused (running on battery)"
+                                    : "Paused (session locked)");
+                            }
+                            else if (!shouldPause && pausedForOcclusion)
+                            {
+                                pausedForOcclusion = false;
+                                clock.Reset(lastPts); // resume in place, no fast-forward burst
+                                Log("Resumed");
+                            }
+                        }
+
+                        if (pausedForOcclusion)
+                        {
+                            Thread.Sleep(200);
+                            loopIterations++;
+                            continue;
+                        }
+
+                        // Eco mode: every 2nd frame is decoded (cheap, keeps the stream
+                        // valid) but not converted/uploaded/presented — video plays at
+                        // half rate for roughly half the processing cost.
+                        bool skipThisFrame = false;
+                        if (EcoMode && gotFirstFrame)
+                        {
+                            _ecoFlip = !_ecoFlip;
+                            skipThisFrame = _ecoFlip;
+                        }
+
+                        if (!videoEnded && _decoder.TryGetNextFrame(out double pts, !skipThisFrame))
+                        {
+                            if (skipThisFrame)
+                            {
+                                lastPts = pts;
+                                loopIterations++;
+                                continue;
+                            }
+                            if (!gotFirstFrame)
+                            {
+                                Log($"First frame ({_decoder.DecoderMode} decode)");
                                 gotFirstFrame = true;
                                 clock.Start(pts);
                             }
                             if (pts < clock.GetCurrentPts() - 1.0) clock.Reset(pts);
-                            scheduler.WaitForNextFrame(pts);
+                            scheduler.WaitForNextFrame(pts, () => !_running);
+                            if (!_running) break;
+                            lastPts = pts;
                             _renderer.DrawNV12Data((IntPtr)_decoder.Nv12Data, _decoder.Width, _decoder.Height, _decoder.Width, _decoder.Height);
                             var presentResult = _renderer.Present(1);
 
@@ -180,6 +294,7 @@ namespace LiveWallpaper.Host
                                     gotFirstFrame = false;
                                     videoEnded = false;
                                     frameCount = 0;
+                                    lastPts = 0;
                                     clock.Reset(0);
                                     continue;
                                 }
@@ -206,6 +321,7 @@ namespace LiveWallpaper.Host
                         gotFirstFrame = false;
                         videoEnded = false;
                         frameCount = 0;
+                        lastPts = 0;
                         clock.Reset(0);
                     }
                     catch (Exception ex)
@@ -320,26 +436,79 @@ namespace LiveWallpaper.Host
             _reattachPending = true;
         }
 
+        private static bool IsOnBattery()
+        {
+            try
+            {
+                return GetSystemPowerStatus(out var s) && s.ACLineStatus == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// True when the foreground window fully covers the primary screen
+        /// (fullscreen game/video, borderless fullscreen, maximized with hidden
+        /// taskbar). Shell/desktop windows never count as cover.
+        /// </summary>
+        private bool IsDesktopCovered()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                if (_nativeWindow != null && fg == _nativeWindow.Handle) return false;
+
+                var sb = new System.Text.StringBuilder(64);
+                GetClassName(fg, sb, sb.Capacity);
+                string cls = sb.ToString();
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd")
+                    return false;
+
+                if (!GetWindowRect(fg, out RECT r)) return false;
+                return r.Left <= 0 && r.Top <= 0 && r.Right >= _screenWidth && r.Bottom >= _screenHeight;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void DoReattach()
         {
             Log("Reattaching wallpaper...");
 
             try
             {
-                IntPtr host = LiveWallpaper.Core.Utils.WorkerWManager.GetWallpaperHost();
+                // Explorer may still be restarting — retry the host lookup for up to
+                // 10s instead of stopping on the first miss.
+                IntPtr host = IntPtr.Zero;
+                for (int i = 0; i < 100; i++)
+                {
+                    if (!_running) return;
+                    host = LiveWallpaper.Core.Utils.WorkerWManager.GetWallpaperHost();
+                    if (host != IntPtr.Zero) break;
+                    Thread.Sleep(100);
+                }
                 if (host == IntPtr.Zero)
                 {
-                    Log("Reattach: Host not found — stopping");
+                    Log("Reattach: Host not found after 10s — stopping");
                     _running = false;
                     return;
                 }
 
                 Result deviceStatus = _renderer.CheckDeviceStatus();
                 bool deviceLost = deviceStatus.Failure;
+                // A destroyed window (Explorer restart) needs the full path even when
+                // the D3D device itself is still perfectly healthy.
+                bool windowDead = _nativeWindow == null || !IsWindow(_nativeWindow.Handle);
 
-                if (deviceLost)
+                if (deviceLost || windowDead)
                 {
-                    Log("Reattach: device lost — full recreation");
+                    Log(deviceLost ? "Reattach: device lost — full recreation"
+                                   : "Reattach: window destroyed — full recreation");
                     _decoder?.Dispose();
                     _decoder = null;
                     _renderer?.Dispose();

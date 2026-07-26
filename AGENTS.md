@@ -1,10 +1,31 @@
 # Project State
 
 ## Architecture
-- **Progman child-window approach**: Wallpaper window is WS_CHILD of Progman, placed below SHELLDLL_DefView in Z-order
-- **D3D11 hardware decoding** via FFmpeg.AutoGen + Vortice.Direct3D11
-- **NV12→RGB shader** renders Y/UV planes from hardware decoder
+- **Progman child-window approach**: Wallpaper window is created top-level (WS_POPUP), then reparented under the desktop host (Progman/WorkerW), placed below SHELLDLL_DefView in Z-order
+- **Software decoding** via FFmpeg.AutoGen (CPU decode + sws_scale to NV12); the GPU part is rendering only. True D3D11VA hardware decode is a future upgrade.
+- **NV12→RGB shader** (Vortice.Direct3D11) converts the uploaded Y/UV planes, BT.709 limited→full range
 - **SwapEffect.FlipSequential** + **WS_EX_LAYERED** + **WS_EX_TRANSPARENT** required for correct rendering
+
+## Round 2 (2026-07-26): hardware decoding + power saving
+- **D3D11VA hardware decoding with automatic software fallback** (`FFmpegDecoder`): vendor-neutral — Intel QuickSync / NVIDIA NVDEC / AMD VCN all work through it. `get_format` picks `AV_PIX_FMT_D3D11` when offered; GPU frames are transferred to system NV12 via `av_hwframe_transfer_data` and fed through the existing scaler/upload path. If hw init fails, the codec never engages hw, or it breaks mid-stream, the decoder reopens itself in software mode — worst case is the old behavior. The log line "First frame (hardware D3D11VA decode)" / "(software decode)" tells you which path is active.
+- **Software fallback is now multi-threaded** (`thread_count = min(cores, 4)`) — the old code decoded even 4K on one core.
+- **Scaler created lazily per real frame format** (needed for hw path; NV12→NV12 same-size is a fast copy).
+- **Eco Mode** (tray option): every 2nd frame is decoded but not converted/uploaded/presented → half frame rate, roughly half the cost.
+- **Pause on Battery** (tray option, default ON) and **pause while session is locked** (SystemEvents.SessionSwitch) — join the existing fullscreen-occlusion pause.
+- Options persist in config.json (`EcoMode`, `PauseOnBattery`).
+
+## Audit fixes (2026-07-26)
+- **Crash-retry limit actually works now**: `Start(videoFile, resetCrashCount)` — automatic restarts pass `false`, so `MaxCrashRetries` (10) can trigger; previously every auto-restart reset the counter → infinite restart loop.
+- **Explorer-restart recovery**: RenderLoop watchdog checks `IsWindow(ourWindow)` every 2s and reattaches when the window died (reliable signal — WorkerW-handle polling was the old false-positive approach). `DoReattach` now retries the host lookup for up to 10s and forces full recreation when the window is dead even if the D3D device is healthy.
+- **No-timestamp streams**: `AV_NOPTS_VALUE` frames now fall back to lastPts + 1/fps instead of resetting the clock every frame (was a max-speed decode busy-loop).
+- **FrameScheduler**: sleeps in ≤100ms cancellable chunks, total wait capped at 5s (a corrupt PTS could previously freeze the loop and hang Stop()).
+- **Occlusion pause**: decoding/rendering pauses while a fullscreen window covers the desktop (checked 1×/s); resumes with clock reset to the last frame.
+- **Odd-dimension videos**: NV12 target rounded down to even (odd sizes crashed texture creation every frame).
+- **Renderer**: back-buffer RTV cached (valid for D3D11 flip-model); shader-compile failures now throw with the compiler message instead of null-refing.
+- **Per-frame allocations** in the decoder hoisted to fields.
+- **Log rotation**: log.txt > 5MB rotates to log.old.txt at startup.
+- **"Start with Windows"** tray item (HKCU Run key). TaskScheduler NuGet package removed (was never used).
+- **Deployment −39MB**: csproj copies only the FFmpeg DLLs actually loaded (avfilter/avdevice dropped; swresample kept — avcodec links it).
 
 ## What Was Fixed
 - Desktop refresh killing wallpaper → DesktopMonitor watchdog + reattachment
